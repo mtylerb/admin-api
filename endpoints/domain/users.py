@@ -16,18 +16,16 @@ from .. import defaultDetailQuery, defaultPatch, userQuery
 from services import Service
 
 from tools import formats
+from tools.oof import Oof
 from tools.config import Config
 from tools.constants import PropTags, PropTypes, ExchangeErrors, PrivateFIDs, Permissions
 from tools.misc import loadPSO
 from tools.permissions import SystemAdminPermission, DomainAdminPermission, DomainAdminROPermission
 from tools.rop import nxTime, makeEidEx
-from tools.storage import StoreInUseError, removeUser, setDirectoryOwner, setDirectoryPermission
+from tools.storage import StoreError, StoreInUseError, removeUser
 from tools.deviceutils import retrieve_lastconnecttime
 
-import configparser
 import json
-import os
-import time
 
 from orm import DB
 
@@ -66,7 +64,7 @@ def usernames():
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users", methods=["GET"])
 @secure(requireDB=True)
 def getUsers(domainID):
-    checkPermissions(DomainAdminROPermission(domainID))
+    checkPermissions(DomainAdminROPermission({"ID": domainID, "publicFolders": False}))
     return userQuery(domainID)
 
 
@@ -78,7 +76,7 @@ def _linksChat(data):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users", methods=["POST"])
 @secure(requireDB=True, authLevel="user")
 def createUser(domainID):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import Users
     data = request.get_json(silent=True) or {}
     data["domainID"] = domainID
@@ -114,7 +112,8 @@ def _loginChanged(user, data):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>", methods=["GET", "PATCH"])
 @secure(requireDB=True, authLevel="user")
 def userObjectEndpoint(domainID, userID):
-    checkPermissions(DomainAdminROPermission(domainID) if request.method == "GET" else DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminROPermission({"ID": domainID, "publicFolders": False}) if request.method == "GET"
+                     else DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     if request.method == "PATCH" and SystemAdminPermission() not in request.auth["user"].permissions():
         data = request.get_json(silent=True) or {}
         data.pop("homeserver", None)
@@ -134,7 +133,7 @@ def userObjectEndpoint(domainID, userID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>", methods=["DELETE"])
 @secure(requireDB=True)
 def deleteUserEndpoint(domainID, userID):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import Users
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
     if user is None:
@@ -147,21 +146,23 @@ def deleteUser(user, deleteChatUser):
         return jsonify(message="Cannot delete superuser"), 400
     try:
         task = removeUser(user.ID, request.args.get("deleteFiles") == "true", deleteChatUser,
-                          permission=DomainAdminPermission(user.domainID))
+                          permission=DomainAdminPermission({"ID": user.domainID, "publicFolders": False}))
     except StoreInUseError as err:
         return jsonify(message="Cannot delete user: "+err.args[0]), 409
+    except StoreError as err:
+        return jsonify(message="Cannot delete user: "+str(err)), err.code
     except SQLAlchemyError:
         return jsonify(message="Cannot delete user: Database commit failed."), 500
     if task is not None:
-        return jsonify(message="Mailbox still in use, user marked as deleted. Deletion continues in background task #"
-                       + str(task.ID), taskID=task.ID), 202
+        return jsonify(message="{}, user marked as deleted. Deletion continues in background task #{}"
+                       .format(task.message, task.ID), taskID=task.ID), 202
     return jsonify(message="isded")
 
 
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/password", methods=["PUT"])
 @secure(requireDB=True, authLevel="user")
 def setUserPassword(domainID, userID):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import Users
     if userID == request.auth["user"].ID:
         return jsonify(message="Cannot reset own password, use '/passwd' endpoint instead"), 400
@@ -206,7 +207,8 @@ def updateUserRoles(domainID, userID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/storeProps", methods=["GET", "DELETE"])
 @secure(requireDB=True)
 def rdUserStoreProps(domainID, userID):
-    checkPermissions(DomainAdminROPermission(domainID) if request.method == "GET" else DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminROPermission({"ID": domainID, "publicFolders": False}) if request.method == "GET"
+                     else DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import DB, Users
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
     if user is None:
@@ -244,7 +246,7 @@ def rdUserStoreProps(domainID, userID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/storeProps", methods=["PATCH"])
 @secure(requireDB=True)
 def setUserStoreProps(domainID, userID):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import DB, Users
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
     data = request.get_json(silent=True)
@@ -301,7 +303,7 @@ def decodeSyncState(data, username):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/sync", methods=["GET"])
 @secure(requireDB=True)
 def getUserSyncData(domainID, userID):
-    checkPermissions(DomainAdminROPermission(domainID))
+    checkPermissions(DomainAdminROPermission({"ID": domainID, "publicFolders": False}))
     props = ("deviceid", "devicetype", "useragent", "deviceuser", "firstsynctime", "lastupdatetime", "asversion")
     from orm.users import DB, Users, UserDevices
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
@@ -339,7 +341,7 @@ def getUserSyncData(domainID, userID):
 
 
 def getUsernamesFromFile(domainID, userID, type):
-    checkPermissions(DomainAdminROPermission(domainID))
+    checkPermissions(DomainAdminROPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import Users
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
     if user is None:
@@ -387,7 +389,7 @@ def sendAss(*args, **kwargs):
 
 
 def writeUsernamesToFile(domainID, userID, type):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     data = request.get_json(silent=True)
     if not isinstance(data, list):
         return jsonify(message="Invalid or missing data"), 400
@@ -424,7 +426,7 @@ def setUserSendas(domainID, userID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/sync/<deviceID>", methods=["DELETE"])
 @secure(requireDB=True)
 def removeDevice(domainID, userID, deviceID):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import DB, UserDevices, Users
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
     if user is None:
@@ -444,7 +446,7 @@ def removeDevice(domainID, userID, deviceID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/sync", methods=["DELETE"])
 @secure(requireDB=True)
 def removeSyncStates(domainID, userID):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import Users
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
     if user is None:
@@ -460,7 +462,7 @@ def removeSyncStates(domainID, userID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/sync/<deviceID>/resync", methods=["PUT"])
 @secure(requireDB=True)
 def resyncDevice(domainID, userID, deviceID):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import Users
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
     if user is None:
@@ -476,7 +478,7 @@ def resyncDevice(domainID, userID, deviceID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/sync/<deviceID>/wipe", methods=["POST", "DELETE"])
 @secure(requireDB=True, authLevel="user")
 def setDeviceWipe(domainID, userID, deviceID):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import DB, Users, UserDevices, UserDeviceHistory
     if not DB.minVersion(93):
         return jsonify(message="Database schema too old - please update to at least n93"), 503
@@ -511,7 +513,7 @@ def setDeviceWipe(domainID, userID, deviceID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/syncPolicy", methods=["GET"])
 @secure(requireDB=True, requireAuth="optional")
 def getDomainSyncPolicy(domainID):
-    checkPermissions(DomainAdminROPermission(domainID))
+    checkPermissions(DomainAdminROPermission({"ID": domainID, "publicFolders": False}))
     from orm.domains import Domains
     domain = Domains.query.filter(Domains.ID == domainID).first()
     if domain is None:
@@ -526,7 +528,7 @@ def getDomainSyncPolicy(domainID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/storeAccess", methods=["POST", "PATCH"])
 @secure(requireDB=True)
 def setUserStoreAccess(domainID, userID):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import Users, DB, UserSecondaryStores
     from sqlalchemy import insert
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
@@ -556,7 +558,7 @@ def setUserStoreAccess(domainID, userID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/storeAccess", methods=["PUT"])
 @secure(requireDB=True)
 def setUserStoreAccessMulti(domainID, userID):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import Users, DB, UserSecondaryStores
     from sqlalchemy import insert
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
@@ -588,7 +590,7 @@ def setUserStoreAccessMulti(domainID, userID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/storeAccess", methods=["GET"])
 @secure(requireDB=True)
 def getUserStoreAccess(domainID, userID):
-    checkPermissions(DomainAdminROPermission(domainID))
+    checkPermissions(DomainAdminROPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import Users
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
     if user is None:
@@ -606,7 +608,7 @@ def getUserStoreAccess(domainID, userID):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/storeAccess/<username>", methods=["DELETE"])
 @secure(requireDB=True)
 def deleteUserStoreAccess(domainID, userID, username):
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import DB, Users, UserSecondaryStores
     user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
     if user is None:
@@ -630,106 +632,40 @@ def deleteUserStoreAccess(domainID, userID, username):
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/oof", methods=["GET"])
 @secure(requireDB=True)
 def getUserOof(domainID, userID):
-    def mkTimeStr(timestamp):
-        return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
-
-    def getReply(maildir, cat):
-        path = os.path.join(maildir, "config", cat)
-        try:
-            with open(path) as file:
-                reply = file.read()
-                subject = reply.find("Subject: ")
-                subject = None if subject == -1 else reply[subject+9:reply.find("\n", subject)]
-                body = reply.find("\n\n")
-                return subject, ("" if body == -1 else reply[body+2:])
-        except Exception:
-            return None, None
-
-    def addIf(name, value):
-        if value is not None:
-            data[name] = value
-
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     from orm.users import Users
-    user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).with_entities(Users.maildir).first()
+    user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
     if user is None:
         return jsonify(message="User not found"), 404
     if not user.maildir:
         return jsonify(message="User has no maildir"), 400
-    data = {"state": 0, "externalAudience": 0}
-    path = os.path.join(user.maildir, "config", "autoreply.cfg")
-    try:
-        parser = configparser.ConfigParser()
-        with open(path) as file:
-            parser.read_string("[none]\n"+file.read())
-    except Exception:
-        return jsonify(data)
-    oofstate = parser["none"]
-    data["state"] = oofstate.getint("oof_state", 0)
-    allowExternal = oofstate.getint("allow_external_oof", 0)
-    externalAudience = oofstate.getint("external_audience", 0)
-    data["externalAudience"] = 0 if not allowExternal else 1 if externalAudience else 2
-    if "start_time" in oofstate:
-        data["startTime"] = mkTimeStr(oofstate.getint("start_time"))
-    if "end_time" in oofstate:
-        data["endTime"] = mkTimeStr(oofstate.getint("end_time"))
-    subject, reply = getReply(user.maildir, "internal-reply")
-    addIf("internalSubject", subject)
-    addIf("internalReply", reply)
-    subject, reply = getReply(user.maildir, "external-reply")
-    addIf("externalSubject", subject)
-    addIf("externalReply", reply)
-    return jsonify(data)
+    with Service("exmdb") as exmdb:
+        client = exmdb.user(user)
+        return jsonify(Oof.fromAutoreplyProps(client.getAutoreplyProperties(0, list(Oof.TAGS))))
 
 
 @API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/oof", methods=["PUT"])
 @secure(requireDB=True)
 def setUserOof(domainID, userID):
-    def getTimestamp(timeStr):
-        return str(int(time.mktime(datetime.strptime(timeStr, "%Y-%m-%d %H:%M:%S").timetuple())))
-
-    def writeBody(maildir, cat, subject, content):
-        path = os.path.join(maildir, "config", cat)
-        if content is None:
-            return os.unlink(path)
-        with open(path, "w", newline="\r\n") as file:
-            file.write('Content-Type: text/html;\n\tcharset="utf-8"\n')
-            if subject:
-                file.write("Subject: "+subject+"\n")
-            file.write("\n")
-            file.write(content)
-        try:
-            setDirectoryOwner(path, Config["options"].get("fileUid"), Config["options"].get("fileGid"))
-            setDirectoryPermission(path, Config["options"].get("filePermissions"))
-        except Exception as err:
-            API.logger.warn(f"Failed to set file permissions: {err}")
-
-    checkPermissions(DomainAdminPermission(domainID))
+    checkPermissions(DomainAdminPermission({"ID": domainID, "publicFolders": False}))
     data = request.get_json(silent=True)
     if not data:
         return jsonify(message="Missing or incomplete data"), 400
     from orm.users import Users
-    user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).with_entities(Users.maildir).first()
+    user = Users.query.filter(Users.ID == userID, Users.domainID == domainID).first()
     if user is None:
         return jsonify(message="User not found"), 404
     if not user.maildir:
         return jsonify(message="User has no maildir"), 400
-    config = os.path.join(user.maildir, "config", "autoreply.cfg")
-    externalAudience = data.get("externalAudience", 0)
-    template = "oof_state = {}\nallow_external_oof = {:d}\nexternal_audience = {:d}\n"
-    with open(config, "w") as file:
-        file.write(template.format(data.get("state", 0), externalAudience != 0, externalAudience == 1))
-        if "startTime" in data:
-            file.write("start_time = "+getTimestamp(data["startTime"])+"\n")
-        if "endTime" in data:
-            file.write("end_time = "+getTimestamp(data["endTime"])+"\n")
     try:
-        setDirectoryOwner(config, Config["options"].get("fileUid"), Config["options"].get("fileGid"))
-        setDirectoryPermission(config, Config["options"].get("filePermissions"))
-    except Exception as err:
-        API.logger.warn(f"Failed to set file permissions: {err}")
-    if "internalReply" in data:
-        writeBody(user.maildir, "internal-reply", data.get("internalSubject"), data["internalReply"])
-    if "externalReply" in data:
-        writeBody(user.maildir, "external-reply", data.get("externalSubject"), data["externalReply"])
+        props = Oof.toAutoreplyProps(data)
+    except ValueError as err:
+        return jsonify(message="Invalid data: {}".format(err)), 400
+    with Service("exmdb") as exmdb:
+        client = exmdb.user(user)
+        try:
+            propvals = [exmdb.TaggedPropval(tag, value) for tag, value in props]
+        except TypeError as err:  # Value does not fit the type of its property
+            return jsonify(message="Invalid data: {}".format(err)), 400
+        client.setAutoreplyProperties(0, propvals)
     return jsonify(message="Success")

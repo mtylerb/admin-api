@@ -421,8 +421,10 @@ class DomainAdminROPermission(PermissionBase):
     Requesting a DomainAdminPermission with parameter '*' and
     requesting DomainAdminPermission for a specific domain from a permission with parameter '*' will both return True.
     """
+    __publicFolders = True
+    __domain = None
 
-    def __init__(self, domainID):
+    def __init__(self, params):
         """Initialize domain admin permission.
 
         Parameters
@@ -435,9 +437,22 @@ class DomainAdminROPermission(PermissionBase):
         ValueError
             `domainID` is neither an integer nor special identifier '*'
         """
-        if domainID != "*" and not isinstance(domainID, int):
-            raise ValueError("DomainAdminROPermission parameter must be integer or '*'")
-        self.__domain = domainID
+        # Wrong format
+        if params is None or params == "":
+            raise ValueError("Missing DomainAdminPermission domain parameter")
+        
+        # Convert deprecated params format (int/"*")
+        # For old databases, assume public folder permissions are granted
+        if not isinstance(params, dict):
+            params = {
+                "ID": params,
+                "publicFolders": True,
+            }
+
+        if params["ID"] != "*" and not isinstance(params["ID"], int):
+            raise ValueError("DomainAdminPermission parameter must be integer or '*'")
+        self.__domain = params["ID"]
+        self.__publicFolders = params["publicFolders"]
 
     def _permits(self, permission):
         """Check if permission is represented.
@@ -448,15 +463,18 @@ class DomainAdminROPermission(PermissionBase):
             Permission to check for equality
 
         Returns
-        -------
+        --------
         bool
             True if domain IDs match or either is a wildcard domain, False otherwise
         """
-        return "*" in (self.__domain, permission.__domain) or self.__domain == permission.__domain
+        domainMatch = "*" in (self.__domain, permission.domainID) or self.__domain == permission.domainID
+        if permission.publicFolders:
+            return self.__publicFolders and domainMatch
+        return domainMatch
 
     def __repr__(self):
         """Return string representation."""
-        return "DomainAdminROPermission({})".format(repr(self.__domain))
+        return "DomainAdminROPermission({}, {})".format(repr(self.domainID), self.publicFolders)
 
     @classmethod
     def capabilities(cls):
@@ -475,9 +493,17 @@ class DomainAdminROPermission(PermissionBase):
         return self.__domain
 
     @property
+    def publicFolders(self):
+        """Return domain parameter."""
+        return self.__publicFolders
+
+    @property
     def params(self):
         """Parameters relevant for the permission."""
-        return self.__domain
+        return {
+            "ID": self.__domain,
+            "publicFolders": self.__publicFolders
+        }
 
 
 @Permissions.register("DomainAdmin")
@@ -491,7 +517,7 @@ class DomainAdminPermission(DomainAdminROPermission):
     requesting DomainAdminPermission for a specific domain from a permission with parameter '*' will both return True.
     """
 
-    def __init__(self, domainID):
+    def __init__(self, params):
         """Initialize domain admin permission.
 
         Parameters
@@ -504,13 +530,11 @@ class DomainAdminPermission(DomainAdminROPermission):
         ValueError
             `domainID` is neither an integer nor special identifier '*'
         """
-        if domainID != "*" and not isinstance(domainID, int):
-            raise ValueError("DomainAdminPermission parameter must be integer or '*'")
-        DomainAdminROPermission.__init__(self, domainID)
+        DomainAdminROPermission.__init__(self, params)
 
     def __repr__(self):
         """Return string representation."""
-        return "DomainAdminPermission({})".format(repr(self.domainID))
+        return "DomainAdminPermission({}, {})".format(repr(self.domainID), self.publicFolders)
 
     @classmethod
     def capabilities(cls):
@@ -579,7 +603,7 @@ class OrgAdminPermission(PermissionBase):
     requesting DomainAdminPermission for a specific domain from a permission with parameter '*' will both return True.
     """
 
-    def __init__(self, orgID):
+    def __init__(self, params):
         """Initialize domain admin permission.
 
         Parameters
@@ -592,9 +616,19 @@ class OrgAdminPermission(PermissionBase):
         ValueError
             `orgID` is neither an integer nor special identifier '*'
         """
-        if orgID != "*" and not isinstance(orgID, int):
-            raise ValueError("OrgAdminPermission parameter must be integer or '*'")
-        self.__org = orgID
+        # Wrong format
+        if params is None or params == "":
+            raise ValueError("Missing DomainAdminPermission domain parameter")
+        
+        # Convert deprecated params format (int/"*")
+        if not isinstance(params, dict):
+            params = {
+                "ID": params, 
+            }
+
+        if params["ID"] != "*" and not isinstance(params["ID"], int):
+            raise ValueError("DomainAdminPermission parameter must be integer or '*'")
+        self.__org = params["ID"]
 
     def permits(self, permission):
         """Check if `permission` is represented.

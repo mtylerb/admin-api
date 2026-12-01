@@ -16,6 +16,7 @@ from services.ldap import LdapService
 
 from tools.permissions import SystemAdminPermission, SystemAdminROPermission
 from tools.permissions import DomainAdminROPermission, OrgAdminPermission, DomainPurgePermission
+from tools.storage import StoreError
 
 from orm import DB
 
@@ -114,7 +115,7 @@ def domainCreate():
 @API.route(api.BaseRoute+"/system/domains/<int:domainID>", methods=["GET"])
 @secure(requireDB=True)
 def getDomain(domainID):
-    checkPermissions(DomainAdminROPermission(domainID))
+    checkPermissions(DomainAdminROPermission({"ID": domainID, "publicFolders": False}))
     from orm.domains import Domains
     return defaultObjectHandler(Domains, domainID, "Domain")
 
@@ -156,10 +157,13 @@ def deleteDomain(domainID):
     checkPermissions(OrgAdminPermission(domain.orgID))
     if request.args.get("purge") == "true":
         checkPermissions(DomainPurgePermission())
-        domain.purge(request.args.get("deleteFiles") == "true")
+        try:
+            domain.purge(request.args.get("deleteFiles") == "true")
+        except StoreError as err:
+            return jsonify(message=str(err)), err.code
         msg = "removed."
     else:
-        domain.delete()
+        domain.softDelete()
         msg = "marked as deleted."
     DB.session.commit()
     return jsonify(message="Domain "+msg)
@@ -168,7 +172,7 @@ def deleteDomain(domainID):
 @API.route(api.BaseRoute+"/system/domains/<int:domainID>/storeProps", methods=["GET"])
 @secure(requireDB=True)
 def getDomainStoreProps(domainID):
-    checkPermissions(DomainAdminROPermission(domainID))
+    checkPermissions(DomainAdminROPermission({"ID": domainID, "publicFolders": False}))
     from orm.domains import Domains
     domain = Domains.query.filter(Domains.ID == domainID).first()
     if domain is None:

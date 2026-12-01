@@ -307,7 +307,7 @@ class Domains(DataModel, DB.Base, NotifyTable):
         if "maxUser" not in data:
             return "Missing required property maxUser"
 
-    def delete(self):
+    def softDelete(self):
         from .users import Users
         self.domainStatus = self.DELETED
         Users.query.filter(Users.domainID == self.ID)\
@@ -321,25 +321,41 @@ class Domains(DataModel, DB.Base, NotifyTable):
                    .update({Users.addressStatus: Users.addressStatus.op("&")(0xF) + (self.NORMAL << 4)},
                            synchronize_session=False)
 
-    def purge(self, deleteFiles=False, printStatus=False):
+    def purge(self, deleteFiles=False, printStatus=None):
         from .misc import DBConf
         from .mlists import MLists, Associations, Specifieds
         from .roles import AdminRoles as AR, AdminRolePermissionRelation as ARPR
         from .users import Users, Aliases, Forwards
         users = Users.query.filter(Users.domainID == self.ID)
         if deleteFiles:
-            from shutil import rmtree
-            us = users.with_entities(Users.maildir).all()
+            from tools.storage import StoreError, removeStores, getExmdb
+            getExmdb()  # Fail before the domain is changed
+            self.softDelete()
+            DB.session.commit()
+            mailboxes = users.filter(Users.maildir != "").all()
+            stores = [(user.maildir, user.homeserver.hostname if user.homeserver is not None else None, True)
+                      for user in mailboxes]
+            owners = {user.maildir: user.ID for user in mailboxes}
+            if self.homedir:
+                stores.append((self.homedir, self.homeserver.hostname if self.homeserver is not None else None, False))
+            DB.session.rollback()  # Fresh snapshot for the updates in removed()
+
+            def removed(path):
+                # Recovering the domain must not restore a user without store
+                if path in owners:
+                    Users.query.filter(Users.ID == owners[path])\
+                               .update({Users.addressStatus: Users.addressStatus.op("&")(0xF0) + Users.DELETED},
+                                       synchronize_session=False)
+                    DB.session.commit()
+
             if printStatus:
-                print("Deleting user directories...", end="")
-            for user in us:
-                if user.maildir != "":
-                    rmtree(user.maildir, True)
-            if printStatus:
-                print("Done.\nDeleting domain directory...", end="")
-            rmtree(self.homedir, True)
-            if printStatus:
-                print("Done.")
+                printStatus("Removing {} store{}...".format(len(stores), "" if len(stores) == 1 else "s"))
+            failed = removeStores(stores, removed)
+            if failed:
+                reasons = [reason if path in reason else "{}: {}".format(path, reason) for path, reason in failed]
+                raise StoreError("{} of {} stores could not be removed, the domain remains marked as deleted: {}{}"
+                                 .format(len(failed), len(stores), ", ".join(reasons[:3]),
+                                         ", ..." if len(failed) > 3 else ""), 409)
         nosync = {"synchronize_session": False}
         mlists = MLists.query.filter(MLists.domainID == self.ID)
         Specifieds.query.filter(Specifieds.listID.in_(mlists.with_entities(MLists.ID))).delete(**nosync)
@@ -388,11 +404,19 @@ class Domains(DataModel, DB.Base, NotifyTable):
             with AutoClean(lambda: DB.session.rollback()):
                 DB.session.add(domain)
                 DB.session.flush()
-                domain.homeserverID, domain.homedir = Servers.allocDomain(domain.ID, props.get("homeserver"))
-                with DomainSetup(domain, DB.session) as ds:
-                    ds.run()
+                domain.homeserverID, prefix = Servers.allocDomain(domain.ID, props.get("homeserver"))
+                # Not usable while its directory may still be that of an earlier domain
+                status, domain.domainStatus = domain.domainStatus, Domains.DELETED
+                ds = DomainSetup(domain, DB.session, prefix)
+                ds.run()
                 if not ds.success:
+                    DB.session.rollback()
+                    if inspect(domain).persistent:  # Was committed for the mailbox server
+                        DB.session.delete(domain)
+                        DB.session.commit()
                     return "Error during domain setup: "+ds.error, ds.errorCode
+                domain.domainStatus = status
+                Domains.NTtouch()
                 if chat:
                     domain.chat = chat
                 DB.session.commit()
@@ -400,7 +424,14 @@ class Domains(DataModel, DB.Base, NotifyTable):
             if createRole and AdminRoles.query.filter(AdminRoles.name == domainAdminRoleName).count() == 0:
                 DB.session.add(AdminRoles({"name": domainAdminRoleName,
                                            "description": "Domain administrator for "+domain.domainname,
-                                           "permissions": [{"permission": "DomainAdmin", "params": domain.ID}]}))
+                                           "permissions": [{
+                                               "permission": "DomainAdmin",
+                                               "params": {
+                                                   "ID": domain.ID,
+                                                   "publicFolders": True
+                                                   }
+                                                }
+                                            ]}))
                 DB.session.commit()
             return domain, 201
         except IntegrityError as err:

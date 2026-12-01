@@ -611,8 +611,10 @@ class Users(DataModel, DB.Base, NotifyTable):
             raise ValueError("License user limit exceeded")
         restored = []
         if self.status == self.DELETED and val != self.DELETED and self.ID is not None:
+            from tools.storage import requireStore
             from tools.tasq import TasQServer
             Users.query.filter(Users.ID == self.ID).with_for_update().first()  # Same lock order as deletion tasks
+            requireStore(self)  # A deletion may have removed the store
             restored = TasQServer.cancelUserDeletion(self.ID, "User was restored")
         self.addressStatus = ((self.addressStatus or 0) & ~self.USER_MASK) | (val & self.USER_MASK)
         if any(params.get("chatActive") for params in restored) and not self.addressStatus:
@@ -820,22 +822,35 @@ class Users(DataModel, DB.Base, NotifyTable):
             user.externID = externID
         except (InvalidAttributeError, MismatchROError, MissingRequiredAttributeError, ValueError) as err:
             return err.args[0], 400
+        displaytype = user.properties.get("displaytypeex", 0)
+        if maildir and displaytype not in (Users.MAILUSER, Users.ROOM, Users.EQUIPMENT):  # Refused by the mailbox servers
+            return "No mailbox can be created for display type {}".format(displaytype), 400
         try:
             with AutoClean(lambda: DB.session.rollback()):
                 DB.session.add(user)
                 DB.session.flush()
                 if maildir:
-                    user.homeserverID, user.maildir = Servers.allocUser(user.ID, props.get("homeserver"))
-                    with UserSetup(user, DB.session) as us:
-                        us.run()
+                    user.homeserverID, prefix = Servers.allocUser(user.ID, props.get("homeserver"))
+                    # Not usable while its directory may still be that of an earlier user
+                    status, user.addressStatus = user.addressStatus, user.addressStatus & ~Users.USER_MASK | Users.DELETED
+                    us = UserSetup(user, DB.session, prefix)
+                    us.run()
+                    if not us.success:
+                        DB.session.rollback()
+                        if inspect(user).persistent:  # Was committed for the mailbox server
+                            DB.session.delete(user)
+                            DB.session.commit()
+                        return "Error during user setup: "+us.error, us.errorCode
+                    DB.session.commit()  # The status is written without reading the row again
+                    user.addressStatus = status
+                    Users.NTtouch()  # Reload the services again now that the user is visible
+                    DB.session.commit()
                 if chat:
                     try:
                         user.chat = chat
                     except ValueError as err:
                         logger.error("Failed to activate chat: "+err.args[0])
                 DB.session.commit()
-                if maildir and not us.success:
-                    return "Error during user setup: "+us.error, us.errorCode
                 if sync:
                     try:
                         user.syncStore()
