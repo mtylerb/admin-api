@@ -52,28 +52,19 @@ class Orgs(DataModel, DB.Base):
         return value
 
 
-# Introduced in n109
-class OrgParam(DB.Base):
-    __tablename__ = "orgparam"
-
-    orgID = Column("org_id", INTEGER(10, unsigned=True), ForeignKey(Orgs.ID), primary_key=True)
-    key = Column("key", VARCHAR(32), nullable=False, primary_key=True)
-    value = Column("value", VARCHAR(255))
-
-    def __init__(self, orgID, key, value):
-        self.orgID = orgID
-        self.key = key
-        self.value = value
-
+class LdapManager():
     @classmethod
-    def loadLdap(cls, orgID):
+    def loadLdap(cls, orgID=None):
         def _addIfDef(dc, d, sc, s, all=False, type=None):
             def tf(v):
                 return v if type is None else type(v)
             if s in sc:
                 dc[d] = tf(sc[s]) if not all else [tf(v) for v in sc[s].split(",")]
 
-        entries = cls.query.filter(cls.orgID == orgID, cls.key.like("ldap_%")).with_entities(cls.key, cls.value).all()
+        query = cls.query.filter(cls.key.like("ldap_%"))
+        if orgID is not None:
+            query = query.filter(cls.orgID == orgID)
+        entries = query.with_entities(cls.key, cls.value).all()
         if len(entries) == 0:
             return None
         plain = {entry.key: entry.value for entry in entries}
@@ -102,11 +93,11 @@ class OrgParam(DB.Base):
         if "ldap_user_attributes" in plain:
             attr_map_list = [m.strip() for m in plain["ldap_user_attributes"].split(",")]
             config["users"]["attributes"] = {entry.split(" ", 1)[0]: entry.split(" ", 1)[1]
-                                             for entry in attr_map_list if " " in entry}
+                                                for entry in attr_map_list if " " in entry}
         return config
 
     @classmethod
-    def saveLdap(cls, orgID, config):
+    def saveLdap(cls, config, orgID=None):
         def _addIfDef(dc, d, sc, s):
             if s in sc and sc[s] is not None:
                 dc[d] = ",".join(str(x) for x in sc[s]) if isinstance(sc[s], list) else str(sc[s])
@@ -138,19 +129,133 @@ class OrgParam(DB.Base):
             _addIfDef(flat, "ldap_group_filter", config["groups"], "groupfilter")
             _addIfDef(flat, "ldap_group_name", config["groups"], "groupname")
             _addIfDef(flat, "ldap_group_memberof", config["groups"], "groupMemberAttr")
-        cls.query.filter(cls.orgID == orgID).delete(synchronize_session=False)
+        query = cls.query.filter(cls.key.like("ldap_%"))
+        if orgID is not None:
+            query = query.filter(cls.orgID == orgID)
+        query.delete(synchronize_session=False)
         for key, value in flat.items():
-            DB.session.add(OrgParam(orgID, key, value))
+            DB.session.add(cls(key, value, orgID))
         DB.session.commit()
 
     @classmethod
-    def wipeLdap(cls, orgID):
-        cls.query.filter(cls.orgID == orgID, cls.key.like("ldap_%")).delete(synchronize_session=False)
+    def wipeLdap(cls, orgID=None):
+        query = cls.query.filter(cls.key.like("ldap_%"))
+        if orgID is not None:
+            query = query.filter(cls.orgID == orgID)
+        query.delete(synchronize_session=False)
         DB.session.commit()
+
+
+class PasswordPolicyManager():
+    PASSWORD_POLICY_DEFAULTS = {
+        "pc_minLength": 6,
+        "pc_requireSpecialChars": False,
+        "pc_requireUppercase": False,
+        "pc_requireLowercase": False,
+        "pc_requireNumbers": False,
+    }
+
+    @classmethod
+    def validatePasswordPolicy(cls, config):
+        if not isinstance(config, dict):
+            return "Invalid password policy"
+        for key, value in config.items():
+            if key not in cls.PASSWORD_POLICY_DEFAULTS:
+                return "Unknown password policy option '{}'".format(key)
+            if key == "pc_minLength":
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    return "pc_minLength must be a non-negative integer"
+            elif not isinstance(value, bool):
+                return "{} must be a boolean".format(key)
+
+    @classmethod
+    def loadPasswordPolicy(cls, orgID=None):
+        query = cls.query.filter(cls.key.like("pc_%"))
+        if orgID is not None:
+            query = query.filter(cls.orgID == orgID)
+        entries = query.with_entities(cls.key, cls.value).all()
+        policy = {}
+        if len(entries) == 0:
+            return policy
+        for entry in entries:
+            if entry.key not in cls.PASSWORD_POLICY_DEFAULTS:
+                continue
+            if entry.key == "pc_minLength":
+                policy[entry.key] = int(entry.value)
+            else:
+                policy[entry.key] = entry.value.lower() in ("true", "yes", "1")
+        return policy
+
+    @classmethod
+    def savePasswordPolicy(cls, config, orgID=None):
+        cls.wipePasswordPolicy(orgID, commit=False)
+        for key, value in config.items():
+            DB.session.add(cls(key, str(value).lower() if isinstance(value, bool) else str(value), orgID))
+        DB.session.commit()
+
+    @classmethod
+    def wipePasswordPolicy(cls, orgID=None, commit=True):
+        query = cls.query.filter(cls.key.like("pc_%"))
+        if orgID is not None:
+            query = query.filter(cls.orgID == orgID)
+        query.delete(synchronize_session=False)
+        if commit:
+            DB.session.commit()
+
+
+# Introduced in n109
+class OrgParam(DB.Base, LdapManager, PasswordPolicyManager):
+    __tablename__ = "orgparam"
+
+    orgID = Column("org_id", INTEGER(10, unsigned=True), ForeignKey(Orgs.ID), primary_key=True)
+    key = Column("key", VARCHAR(32), nullable=False, primary_key=True)
+    value = Column("value", VARCHAR(255))
+
+    def __init__(self, key, value, orgID):
+        self.orgID = orgID
+        self.key = key
+        self.value = value
+
 
     @classmethod
     def ldapOrgs(cls):
         return [entry[0] for entry in cls.query.with_entities(cls.orgID.distinct()).filter(cls.key.like("ldap_%"))]
+
+    @classmethod
+    def effectivePasswordPolicy(cls, orgID=None):
+        """Get the password policy that applies to an organization.
+
+        Returns the organization specific policy if set, otherwise the global policy if set,
+        otherwise the default policy. Options missing from the selected policy are filled with defaults.
+
+        Parameters
+        ----------
+        orgID : int, optional
+            ID of the organization. If omitted, the organization policy is skipped.
+
+        Returns
+        -------
+        dict
+            Effective password policy
+        """
+        policy = cls.loadPasswordPolicy(orgID) if orgID else {}
+        if not policy:
+            policy = DefaultOrgParam.loadPasswordPolicy()
+        result = dict(cls.PASSWORD_POLICY_DEFAULTS)
+        result.update(policy)
+        return result
+
+
+# Introduced in n109
+class DefaultOrgParam(DB.Base, LdapManager, PasswordPolicyManager):
+    __tablename__ = "default_orgparam"
+
+    key = Column("key", VARCHAR(32), nullable=False, primary_key=True)
+    value = Column("value", VARCHAR(255))
+
+    def __init__(self, key, value, _):  # Empty variable for orgID, which isn't used in this table
+        self.key = key
+        self.value = value
 
 
 class Domains(DataModel, DB.Base, NotifyTable):

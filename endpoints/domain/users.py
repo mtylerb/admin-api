@@ -49,7 +49,10 @@ def resetPasswd(username):
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not isinstance(data.get("new"), str):
         return jsonify(message="Incomplete data"), 400
-    user.password = data["new"]
+    try:
+        user.password = data["new"]
+    except ValueError as err:
+        return jsonify(message=err.args[0]), 400
     DB.session.commit()
     return jsonify(message="Password reset successfully.")
 
@@ -86,7 +89,9 @@ def createUser(domainID):
     if _linksChat(data):
         return jsonify(message="Attribute 'chat' must be a boolean"), 400
     isContact = data.get("status") == Users.CONTACT
-    result, code = Users.mkContact(data) if isContact else Users.create(data)
+    isAdmin = data.get("status") == Users.ADMIN
+    maildir = request.args.get("maildir", "true") == "true"
+    result, code = Users.mkContact(data) if isContact else Users.create(data, maildir=(not isAdmin and maildir))
     if code != 201:
         return jsonify(message=result), code
     return jsonify(result.fulldesc()), 201
@@ -144,6 +149,8 @@ def deleteUserEndpoint(domainID, userID):
 def deleteUser(user, deleteChatUser):
     if user.ID == 0:
         return jsonify(message="Cannot delete superuser"), 400
+    if request.auth["user"].ID == user.ID:
+        return jsonify(message="Cannot commit sudoku"), 400
     try:
         task = removeUser(user.ID, request.args.get("deleteFiles") == "true", deleteChatUser,
                           permission=DomainAdminPermission({"ID": user.domainID, "publicFolders": False}))
@@ -175,7 +182,10 @@ def setUserPassword(domainID, userID):
     data = request.get_json(silent=True)
     if data is None or "new" not in data:
         return jsonify(message="Incomplete data"), 400
-    user.password = data["new"]
+    try:
+        user.password = data["new"]
+    except ValueError as err:
+        return jsonify(message=err.args[0]), 400
     DB.session.commit()
     return jsonify(message="Success")
 

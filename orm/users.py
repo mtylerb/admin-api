@@ -152,6 +152,7 @@ class Users(DataModel, DB.Base, NotifyTable):
     addressStatus = Column("address_status", TINYINT, nullable=False, server_default="0")
     privilegeBits = Column("privilege_bits", INTEGER(10, unsigned=True), nullable=False, default=0)
     externID = Column("externid", VARBINARY(64))
+    ldapSyncState = OptionalC(135, "0", Column("ldap_sync_state", TINYINT, nullable=False, server_default="0"))
     chatID = OptionalC(78, "NULL", Column("chat_id", VARCHAR(26)))
     lang = Column("lang", VARCHAR(32), nullable=False, server_default="")
     homeserverID = OptionalC(104, "0", Column("homeserver", TINYINT(unsigned=True), nullable=False, server_default="0"))
@@ -181,6 +182,7 @@ class Users(DataModel, DB.Base, NotifyTable):
     _dictmapping_ = ((Id(), Text("username", flags="patch")),
                      (Id("domainID", flags="init"),
                       {"attr": "ldapID", "flags": "patch"},
+                      Int("ldapSyncState"),
                       Int("status", filter="set", flags="patch")),
                      (Text("lang", match=False, flags="patch"),
                       BoolP("pop3_imap", flags="patch"),
@@ -240,11 +242,16 @@ class Users(DataModel, DB.Base, NotifyTable):
 
     NORMAL = 0
     SUSPENDED = 1
+    ADMIN = 2
     DELETED = 3
     SHARED = 4
     CONTACT = 5
     USER_MASK = 0x07
     DOMAIN_MASK = 0x30
+
+    SYNC_UNKNOWN = 0
+    SYNC_SUCCESS = 1
+    SYNC_FAILED = 2
 
     _chatUser = None
     _propcache = None
@@ -297,6 +304,8 @@ class Users(DataModel, DB.Base, NotifyTable):
         # Necessary because retrieving domainnames causes the partially created user to be flushed, resulting in DB errors
         self.orgDomains = {d._domainname for d in Domains.query.filter(Domains.orgID == props["domain"].orgID)
                                                                .with_entities(Domains._domainname)}
+        # Set domain before applying props so the password setter can resolve the effective password policy
+        self.domainID = props["domain"].ID
         self.fromdict(props, *args, **kwargs)
         self.addressStatus = (self.addressStatus or 0) | status
 
@@ -335,7 +344,7 @@ class Users(DataModel, DB.Base, NotifyTable):
             DataModel.fromdict(self, { "aliases": [] })
             DB.session.flush()
             DataModel.fromdict(self, { "aliases": set([a.aliasname.lower() for a in currentAliases])})
-            
+
         # Deduplicate aliases
         if "aliases" in patches:
             aliases = set([alias.lower() for alias in patches.get("aliases")])
@@ -410,6 +419,21 @@ class Users(DataModel, DB.Base, NotifyTable):
 
     @password.setter
     def password(self, pw):
+        if DB.minVersion(109):
+            from orm.domains import OrgParam
+            with DB.session.no_autoflush:
+                orgID = Domains.query.filter(Domains.ID == self.domainID).with_entities(Domains.orgID).scalar()
+                policy = OrgParam.effectivePasswordPolicy(orgID)
+            if len(pw) < policy["pc_minLength"]:
+                raise ValueError("Password must be at least {} characters long".format(policy["pc_minLength"]))
+            if policy["pc_requireUppercase"] and not any(c.isupper() for c in pw):
+                raise ValueError("Password must contain at least one uppercase letter")
+            if policy["pc_requireLowercase"] and not any(c.islower() for c in pw):
+                raise ValueError("Password must contain at least one lowercase letter")
+            if policy["pc_requireNumbers"] and not any(c.isdigit() for c in pw):
+                raise ValueError("Password must contain at least one number")
+            if policy["pc_requireSpecialChars"] and all(c.isalnum() for c in pw):
+                raise ValueError("Password must contain at least one special character")
         # On OpenBSD only blowfish is supported
         if sys.platform.startswith("openbsd"):
             _method = crypt.METHOD_BLOWFISH
@@ -610,7 +634,7 @@ class Users(DataModel, DB.Base, NotifyTable):
         if self.status and not val and Users.count() >= getLicense().users:
             raise ValueError("License user limit exceeded")
         restored = []
-        if self.status == self.DELETED and val != self.DELETED and self.ID is not None:
+        if self.status in [self.DELETED ,self.ADMIN] and val not in [self.DELETED ,self.ADMIN] and self.ID is not None:
             from tools.storage import requireStore
             from tools.tasq import TasQServer
             Users.query.filter(Users.ID == self.ID).with_for_update().first()  # Same lock order as deletion tasks
@@ -820,6 +844,8 @@ class Users(DataModel, DB.Base, NotifyTable):
         try:
             user = Users(props)
             user.externID = externID
+            if externID is not None:
+                user.ldapSyncState = Users.SYNC_SUCCESS
         except (InvalidAttributeError, MismatchROError, MissingRequiredAttributeError, ValueError) as err:
             return err.args[0], 400
         displaytype = user.properties.get("displaytypeex", 0)
